@@ -19,8 +19,8 @@ tv
 ## Keys
 
 - `Up`/`Down` or `j`/`k`: select a session
-- `Enter`: exit the visor and attach to the selected session
+- `Enter`: attach to the selected session; detach from tmux to return to the visor
 - `r`: refresh immediately
 - `q` or `Esc`: quit
 
-An asterisk marks a tmux session that is currently attached.
+Sessions are listed alphabetically. An asterisk marks the currently selected session.
