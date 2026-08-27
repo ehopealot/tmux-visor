@@ -59,6 +59,23 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
         self.assertEqual(tmux_visor.session_label(session), "* build  1:api")
 
+    def test_monochrome_palette_uses_no_color_pairs(self):
+        palette = tmux_visor.palette_for_colors(False)
+
+        self.assertEqual(palette.title, 0)
+        self.assertEqual(palette.selected, 0)
+        self.assertEqual(palette.attached, 0)
+        self.assertEqual(palette.hint, 0)
+        self.assertEqual(palette.error, 0)
+
+    def test_color_palette_assigns_distinct_semantic_pairs(self):
+        palette = tmux_visor.palette_for_colors(True)
+
+        self.assertEqual(
+            (palette.title, palette.selected, palette.attached, palette.hint, palette.error),
+            (1, 2, 3, 4, 5),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
