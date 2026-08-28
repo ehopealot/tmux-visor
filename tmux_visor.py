@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Interactive terminal dashboard for tmux sessions."""
+"""Interactive terminal dashboard for tmux sessions.
+
+Layout: a scrolling session list on the left, live preview columns on the
+right. Every visible session gets its own live pane tail; the selected
+session is highlighted across the list and its preview column.
+"""
 
 from __future__ import annotations
 
 import curses
 from dataclasses import dataclass
+import locale
 import re
 import subprocess
 from typing import Callable, Literal
 
 
 PANE_FORMAT = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_active}\t#{session_attached}"
-REFRESH_MS = 1_000
+REFRESH_MS = 400
 ANSI_COLOR_PAIR_START = 10
+MIN_PREVIEW_WIDTH = 24
+SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧▌▀"
 SGR_PATTERN = re.compile(r"\x1b\[([0-9;]*)m")
+NON_SGR_ESCAPE_PATTERN = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[A-LN-Za-ln-z])")
 
 
 @dataclass(frozen=True)
@@ -25,6 +34,7 @@ class Palette:
     attached: int
     hint: int
     error: int
+    dim: int
     preview_user: int
     preview_assistant: int
 
@@ -32,25 +42,35 @@ class Palette:
 def palette_for_colors(colors_available: bool) -> Palette:
     """Choose stable semantic pair identifiers with a monochrome fallback."""
     if not colors_available:
-        return Palette(0, 0, 0, 0, 0, 0, 0)
-    return Palette(1, 2, 3, 4, 5, 6, 7)
+        return Palette(0, 0, 0, 0, 0, 0, 0, 0)
+    return Palette(1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def initialize_palette() -> Palette:
-    """Configure the subtle dashboard palette if the terminal supports color."""
+    """Configure the dashboard palette, upgrading to 256 colors when available."""
     palette = palette_for_colors(curses.has_colors())
     if not any(vars(palette).values()):
         return palette
     try:
         curses.start_color()
         curses.use_default_colors()
-        curses.init_pair(palette.title, curses.COLOR_CYAN, -1)
-        curses.init_pair(palette.selected, curses.COLOR_WHITE, curses.COLOR_BLUE)
-        curses.init_pair(palette.attached, curses.COLOR_GREEN, -1)
-        curses.init_pair(palette.hint, curses.COLOR_YELLOW, -1)
-        curses.init_pair(palette.error, curses.COLOR_RED, -1)
-        curses.init_pair(palette.preview_user, curses.COLOR_CYAN, -1)
-        curses.init_pair(palette.preview_assistant, curses.COLOR_MAGENTA, -1)
+        wide = curses.COLORS >= 256
+        if wide:
+            colors = dict(title=75, selected=231, selected_bg=25, attached=114,
+                          hint=245, error=203, dim=240, preview_user=81, preview_assistant=176)
+        else:
+            colors = dict(title=curses.COLOR_CYAN, selected=curses.COLOR_WHITE, selected_bg=curses.COLOR_BLUE,
+                          attached=curses.COLOR_GREEN, hint=curses.COLOR_YELLOW, error=curses.COLOR_RED,
+                          dim=curses.COLOR_WHITE, preview_user=curses.COLOR_CYAN,
+                          preview_assistant=curses.COLOR_MAGENTA)
+        curses.init_pair(palette.title, colors["title"], -1)
+        curses.init_pair(palette.selected, colors["selected"], colors["selected_bg"])
+        curses.init_pair(palette.attached, colors["attached"], -1)
+        curses.init_pair(palette.hint, colors["hint"], -1)
+        curses.init_pair(palette.error, colors["error"], -1)
+        curses.init_pair(palette.dim, colors["dim"], -1)
+        curses.init_pair(palette.preview_user, colors["preview_user"], -1)
+        curses.init_pair(palette.preview_assistant, colors["preview_assistant"], -1)
         for offset, color in enumerate(
             (
                 curses.COLOR_BLACK,
@@ -100,10 +120,21 @@ def load_sessions(run: Callable[[list[str]], str]) -> list[Session]:
     return parse_active_panes(run(["tmux", "list-panes", "-a", "-F", PANE_FORMAT]))
 
 
+def session_row(session: Session, selected: bool) -> str:
+    """Format the left-aligned part of a session-list row."""
+    marker = "▸ " if selected else "  "
+    dot = "●" if session.attached else "○"
+    return f"{marker}{dot} {session.name}"
+
+
+def session_window_label(session: Session) -> str:
+    """Format the right-aligned window location for a session-list row."""
+    return f"{session.window_index}:{session.window_name}"
+
+
 def session_label(session: Session, selected: bool = False) -> str:
-    """Format a compact label for the session list."""
-    marker = "*" if selected else " "
-    return f"{marker} {session.name}  {session.window_index}:{session.window_name}"
+    """Format a compact single-line label for a session."""
+    return f"{session_row(session, selected)}  {session_window_label(session)}"
 
 
 def attach_command(session: Session) -> list[str]:
@@ -116,17 +147,25 @@ def new_session_command(name: str) -> list[str]:
     return ["tmux", "new-session", "-s", name]
 
 
-def load_preview(pane_id: str, run: Callable[[list[str]], str]) -> list[str]:
-    """Capture the most recent content of a pane, preserving SGR color escapes."""
-    return run(["tmux", "capture-pane", "-p", "-e", "-t", pane_id, "-S", "-15"]).splitlines()
+def load_preview(pane_id: str, run: Callable[[list[str]], str], lines: int, offset: int = 0) -> list[str]:
+    """Capture pane tail content, preserving SGR color escapes.
+
+    ``offset`` freezes the window that many lines above the live bottom.
+    """
+    captured = run(
+        ["tmux", "capture-pane", "-p", "-e", "-J", "-t", pane_id, "-S", str(-(lines + offset + 2))]
+    ).splitlines()
+    if offset > 0:
+        return captured[-(lines + offset) : -offset or None]
+    return captured[-lines:] if lines > 0 else []
 
 
 PreviewRole = Literal["user", "assistant"]
 
 
 def strip_sgr(line: str) -> str:
-    """Remove ANSI SGR escape sequences from captured terminal text."""
-    return SGR_PATTERN.sub("", line)
+    """Remove ANSI escape sequences from captured terminal text."""
+    return NON_SGR_ESCAPE_PATTERN.sub("", SGR_PATTERN.sub("", line))
 
 
 def role_header(line: str) -> PreviewRole | None:
@@ -175,20 +214,26 @@ def run_tmux(command: list[str]) -> str:
         raise RuntimeError(message) from error
 
 
-def add_line(screen: curses.window, row: int, text: str, width: int, style: int = 0) -> None:
-    """Draw one clipped line without allowing curses to wrap it."""
-    if row < 0 or width <= 0:
+def add_text(screen: curses.window, row: int, col: int, text: str, limit: int, style: int = 0) -> None:
+    """Draw one clipped string starting at ``col`` without wrapping."""
+    if row < 0 or limit <= 0 or not text:
         return
     try:
-        screen.addnstr(row, 0, text, max(width - 1, 0), style)
+        screen.addnstr(row, col, text, limit, style)
     except curses.error:
         pass
+
+
+def add_line(screen: curses.window, row: int, text: str, width: int, style: int = 0) -> None:
+    """Draw one clipped line without allowing curses to wrap it."""
+    add_text(screen, row, 0, text, max(width - 1, 0), style)
 
 
 def ansi_segments(line: str, base_style: int, colors_available: bool) -> list[tuple[str, int]]:
     """Split a line into printable chunks with curses attributes from ANSI SGR color codes."""
     segments: list[tuple[str, int]] = []
     style = base_style
+    line = NON_SGR_ESCAPE_PATTERN.sub("", line)
     position = 0
     for match in SGR_PATTERN.finditer(line):
         if match.start() > position:
@@ -208,12 +253,20 @@ def ansi_segments(line: str, base_style: int, colors_available: bool) -> list[tu
     return [(text, style) for text, style in segments if text]
 
 
-def add_ansi_line(screen: curses.window, row: int, text: str, width: int, base_style: int, colors_available: bool) -> None:
+def add_ansi_line(
+    screen: curses.window,
+    row: int,
+    col: int,
+    text: str,
+    limit: int,
+    base_style: int,
+    colors_available: bool,
+) -> None:
     """Draw one clipped line, interpreting ANSI SGR colors when present."""
-    if row < 0 or width <= 0:
+    if row < 0 or limit <= 0:
         return
-    column = 0
-    remaining = max(width - 1, 0)
+    column = col
+    remaining = limit
     try:
         for segment, style in ansi_segments(text, base_style, colors_available):
             if remaining <= 0:
@@ -224,6 +277,23 @@ def add_ansi_line(screen: curses.window, row: int, text: str, width: int, base_s
             remaining -= written
     except curses.error:
         pass
+
+
+def compute_columns(session_count: int, available_width: int) -> tuple[int, int]:
+    """Return (count, width) of preview columns that fit the available width."""
+    if session_count <= 0 or available_width < MIN_PREVIEW_WIDTH:
+        return (0, 0)
+    count = max(1, min(session_count, available_width // MIN_PREVIEW_WIDTH))
+    width = (available_width - (count - 1)) // count
+    return (count, width)
+
+
+def clamp_window(start: int, selected: int, window_size: int, total: int) -> int:
+    """Scroll a window so ``selected`` stays visible with minimal movement."""
+    window_size = max(1, window_size)
+    if total <= window_size:
+        return 0
+    return min(max(start, selected - window_size + 1), min(selected, total - window_size))
 
 
 def prompt_session_name(screen: curses.window, palette: Palette) -> str | None:
@@ -250,6 +320,129 @@ def prompt_session_name(screen: curses.window, palette: Palette) -> str | None:
     return name or None
 
 
+def draw_header(screen: curses.window, palette: Palette, width: int, stats: str) -> None:
+    """Draw the title line and its rule."""
+    add_text(screen, 0, 0, "tv · tmux visor", width - 1, curses.A_BOLD | color_attribute(palette.title))
+    if stats:
+        add_text(screen, 0, max(0, width - len(stats) - 2), stats, len(stats), color_attribute(palette.hint))
+    add_text(screen, 1, 0, "─" * max(width - 1, 0), width - 1, color_attribute(palette.dim))
+
+
+def draw_status_bar(
+    screen: curses.window,
+    palette: Palette,
+    width: int,
+    row: int,
+    hints: str,
+    state: str,
+) -> None:
+    """Draw the key hints and a right-aligned live indicator."""
+    add_text(screen, row, 0, hints, width - 1, curses.A_DIM | color_attribute(palette.hint))
+    if state:
+        style = color_attribute(palette.attached)
+        add_text(screen, row, max(0, width - len(state) - 2), state, len(state), style)
+
+
+def draw_session_list(
+    screen: curses.window,
+    palette: Palette,
+    sessions: list[Session],
+    selected: int,
+    row_top: int,
+    row_bottom: int,
+    width: int,
+    list_start: int,
+) -> None:
+    """Draw the scrolling session list into its column."""
+    rows = max(0, row_bottom - row_top + 1)
+    if rows <= 0:
+        return
+    top, bottom = row_top, row_bottom
+    if list_start > 0 and rows > 2:
+        add_text(screen, top, 0, f"↑ {list_start} more", width, curses.A_DIM | color_attribute(palette.dim))
+        top += 1
+    end = list_start + rows
+    if end < len(sessions) and rows > 2:
+        add_text(screen, bottom, 0, f"↓ {len(sessions) - end} more", width, curses.A_DIM | color_attribute(palette.dim))
+        bottom -= 1
+    visible = sessions[list_start : bottom - top + 1 + list_start]
+    for offset, session in enumerate(visible):
+        index = list_start + offset
+        row = top + offset
+        is_selected = index == selected
+        if is_selected:
+            style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+            add_text(screen, row, 0, session_row(session, True).ljust(width - 1)[: width - 1], width - 1, style)
+            label = session_window_label(session)
+            add_text(screen, row, max(0, width - len(label) - 1), label, len(label), style)
+        else:
+            add_text(screen, row, 0, session_row(session, False), width, color_attribute(palette.hint))
+            dot_style = color_attribute(palette.attached) if session.attached else color_attribute(palette.dim)
+            add_text(screen, row, 3, "●" if session.attached else "○", 1, dot_style)
+            label = session_window_label(session)
+            add_text(screen, row, max(0, width - len(label) - 1), label, len(label), curses.A_DIM | color_attribute(palette.dim))
+
+
+def draw_preview_column(
+    screen: curses.window,
+    palette: Palette,
+    session: Session,
+    is_selected: bool,
+    col: int,
+    width: int,
+    row_header: int,
+    row_text_top: int,
+    row_bottom: int,
+    lines: list[str],
+    offset: int,
+) -> None:
+    """Draw one live preview column: header bar, rule, and tail-anchored text."""
+    header = session.name
+    if offset > 0:
+        header += f" ↑{offset}"
+    selected_border = is_selected and width >= 3 and row_bottom > row_header
+    if selected_border:
+        style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+        title = f" ▸ {header} "[: width - 2]
+        top = f"╭{title}{'─' * max(0, width - len(title) - 2)}╮"
+        add_text(screen, row_header, col, top, width, style)
+        for row in range(row_header + 1, row_bottom):
+            add_text(screen, row, col, "│", 1, style)
+            add_text(screen, row, col + width - 1, "│", 1, style)
+        add_text(screen, row_bottom, col, f"╰{'─' * (width - 2)}╯", width, style)
+        row_text_top, text_col, text_width, text_bottom = row_header + 1, col + 1, width - 2, row_bottom - 1
+    else:
+        if is_selected:
+            style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+            add_text(screen, row_header, col, f" ▸ {header} ".ljust(width)[:width], width, style)
+            add_text(screen, row_header + 1, col, "═" * width, width, color_attribute(palette.title))
+        else:
+            header_style = color_attribute(palette.attached) if session.attached else color_attribute(palette.hint)
+            add_text(screen, row_header, col, f" {header} "[:width], width, header_style)
+            add_text(screen, row_header + 1, col, "─" * width, width, color_attribute(palette.dim))
+        text_col, text_width, text_bottom = col, width, row_bottom
+
+    rows = max(0, text_bottom - row_text_top + 1)
+    if rows <= 0:
+        return
+    lines = [line.expandtabs(4).rstrip() for line in lines[-rows:]]
+    colors_available = any(vars(palette).values())
+    row = text_bottom - (len(lines) - 1)
+    roles = preview_roles(lines) if is_selected else [None] * len(lines)
+    for line, role in zip(lines, roles):
+        if is_selected:
+            if role == "user":
+                base = color_attribute(palette.preview_user)
+            elif role == "assistant":
+                base = color_attribute(palette.preview_assistant)
+            else:
+                base = 0
+            add_ansi_line(screen, row, text_col, line, text_width, base, colors_available)
+        else:
+            add_text(screen, row, text_col, strip_sgr(line), text_width, curses.A_DIM | color_attribute(palette.dim))
+        row += 1
+
+
 def dashboard(screen: curses.window, initial_selected_name: str | None = None) -> DashboardAction:
     """Run the dashboard, returning the action chosen by the user."""
     curses.curs_set(0)
@@ -257,9 +450,29 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
     screen.keypad(True)
     screen.timeout(REFRESH_MS)
     selected = 0
+    list_start = 0
+    column_start = 0
+    spin = 0
+    scroll_offsets: dict[str, int] = {}
     sessions: list[Session] = []
     selected_name = initial_selected_name
     error = ""
+
+    def drain_keys(first: int) -> list[int]:
+        if first == -1:
+            return []
+        keys = [first]
+        try:
+            screen.nodelay(True)
+            while True:
+                extra = screen.getch()
+                if extra == -1:
+                    break
+                keys.append(extra)
+            screen.nodelay(False)
+        except AttributeError:
+            pass
+        return keys
 
     while True:
         if sessions and selected < len(sessions):
@@ -270,76 +483,104 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
             if selected_name:
                 selected = next((i for i, item in enumerate(sessions) if item.name == selected_name), selected)
             selected = min(selected, max(len(sessions) - 1, 0))
-            preview = load_preview(sessions[selected].pane_id, run_tmux) if sessions else []
         except RuntimeError as exc:
-            sessions, preview, error = [], [], str(exc)
+            sessions, error = [], str(exc)
 
         screen.erase()
         height, width = screen.getmaxyx()
-        add_line(screen, 0, "tv — tmux visor", width, curses.A_BOLD | color_attribute(palette.title))
-        add_line(
-            screen,
-            1,
-            "↑/↓ or j/k: select   Enter: attach   n: new session   r: refresh   q: quit",
-            width,
-            curses.A_DIM | color_attribute(palette.hint),
-        )
+        body_top, body_bottom = 2, max(2, height - 2)
+        attached_count = sum(1 for session in sessions if session.attached)
+        stats = f"{len(sessions)} sessions · {attached_count} attached · {SPINNER_FRAMES[spin % len(SPINNER_FRAMES)]} live"
+        draw_header(screen, palette, width, stats)
 
         if error:
-            add_line(screen, 3, f"tmux: {error}", width, curses.A_BOLD | color_attribute(palette.error))
+            add_line(screen, body_top, f"tmux: {error}", width, curses.A_BOLD | color_attribute(palette.error))
         elif not sessions:
-            add_line(screen, 3, "No tmux sessions found.", width)
+            message = "No tmux sessions — press n to create one"
+            add_line(screen, body_top, message.center(max(width - 1, 0)), width, color_attribute(palette.hint))
         else:
-            list_limit = max(1, min(len(sessions), height // 2 - 2))
-            list_start = min(max(0, selected - list_limit + 1), max(len(sessions) - list_limit, 0))
-            visible_sessions = sessions[list_start : list_start + list_limit]
-            for offset, session in enumerate(visible_sessions):
-                index = list_start + offset
-                if index == selected:
-                    style = curses.A_BOLD | color_attribute(palette.selected)
-                elif session.attached:
-                    style = color_attribute(palette.attached)
-                else:
-                    style = 0
-                add_line(screen, 3 + offset, session_label(session, selected=index == selected), width, style)
-            preview_start = 4 + list_limit
-            add_line(
-                screen,
-                preview_start,
-                f"Preview: {sessions[selected].name}",
-                width,
-                curses.A_BOLD | color_attribute(palette.title),
-            )
-            visible_preview = preview[: max(0, height - preview_start - 1)]
-            colors_available = any(vars(palette).values())
-            for offset, (line, role) in enumerate(zip(visible_preview, preview_roles(visible_preview))):
-                if role == "user":
-                    style = color_attribute(palette.preview_user)
-                elif role == "assistant":
-                    style = color_attribute(palette.preview_assistant)
-                else:
-                    style = 0
-                add_ansi_line(screen, preview_start + 1 + offset, line, width, style, colors_available)
+            list_width = min(max(22, max(len(session.name) for session in sessions) + 12), max(22, width // 3))
+            rows = max(1, body_bottom - body_top + 1)
+            list_start = clamp_window(list_start, selected, rows, len(sessions))
+            draw_session_list(screen, palette, sessions, selected, body_top, body_bottom, list_width, list_start)
+            for row in range(body_top, body_bottom + 1):
+                add_text(screen, row, list_width, "│", 1, color_attribute(palette.dim))
+
+            preview_x = list_width + 2
+            available = max(0, width - preview_x - 1)
+            columns, column_width = compute_columns(len(sessions), available)
+            column_start = clamp_window(column_start, selected, columns, len(sessions))
+            preview_rows = max(1, body_bottom - body_top - 1)
+            offset = scroll_offsets.get(sessions[selected].name, 0)
+            for position in range(columns):
+                index = column_start + position
+                if index >= len(sessions):
+                    break
+                session = sessions[index]
+                col = preview_x + position * (column_width + 1)
+                is_selected = index == selected
+                try:
+                    lines = load_preview(
+                        session.pane_id, run_tmux, preview_rows + 2, offset if is_selected else 0
+                    )
+                except RuntimeError:
+                    lines = ["(pane exited)"]
+                draw_preview_column(
+                    screen, palette, session, is_selected, col, column_width,
+                    body_top, body_top + 2, body_bottom, lines, offset if is_selected else 0,
+                )
+
+        state = ""
+        if sessions:
+            state = f"{selected + 1}/{len(sessions)}"
+            if scroll_offsets.get(sessions[selected].name, 0) > 0:
+                state += " · ↑ scrolled (L = live)"
+            else:
+                state += " · live"
+        draw_status_bar(
+            screen, palette, width, height - 1,
+            "↑/↓ jk select · ↵ attach · n new · PgUp/[ ] scroll · L live · g/G ends · r refresh · q quit",
+            state,
+        )
 
         screen.refresh()
-        key = screen.getch()
-        if key in (ord("q"), 27):
-            return None
-        if key in (curses.KEY_UP, ord("k")) and sessions:
-            selected = max(0, selected - 1)
-        elif key in (curses.KEY_DOWN, ord("j")) and sessions:
-            selected = min(len(sessions) - 1, selected + 1)
-        elif key == ord("n"):
-            name = prompt_session_name(screen, palette)
-            if name:
-                return NewSession(name)
-        elif key in (curses.KEY_ENTER, 10, 13) and sessions:
-            return sessions[selected]
-        # Timeout and r both cause the next loop to reload tmux state.
+        spin += 1
+        keys = drain_keys(screen.getch())
+        for key in keys:
+            if key in (ord("q"), 27):
+                return None
+            if key in (curses.KEY_UP, ord("k")) and sessions:
+                selected = max(0, selected - 1)
+            elif key in (curses.KEY_DOWN, ord("j")) and sessions:
+                selected = min(len(sessions) - 1, selected + 1)
+            elif key in (curses.KEY_HOME, ord("g")) and sessions:
+                selected = 0
+            elif key in (curses.KEY_END, ord("G")) and sessions:
+                selected = len(sessions) - 1
+            elif key in (curses.KEY_PPAGE, ord("[")) and sessions:
+                name = sessions[selected].name
+                scroll_offsets[name] = scroll_offsets.get(name, 0) + max(1, (height - 6) // 2)
+            elif key in (curses.KEY_NPAGE, ord("]")) and sessions:
+                name = sessions[selected].name
+                next_offset = scroll_offsets.get(name, 0) - max(1, (height - 6) // 2)
+                scroll_offsets[name] = max(0, next_offset)
+            elif key in (ord("L"), ord("l")) and sessions:
+                scroll_offsets[sessions[selected].name] = 0
+            elif key == ord("n"):
+                name = prompt_session_name(screen, palette)
+                if name:
+                    return NewSession(name)
+            elif key in (curses.KEY_ENTER, 10, 13) and sessions:
+                return sessions[selected]
+            # Timeout and r both cause the next loop to reload tmux state.
 
 
 def main() -> int:
     """Start the visor, attaching to selected sessions until the user quits."""
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
     last_selected_name: str | None = None
     while True:
         action = curses.wrapper(dashboard, last_selected_name)

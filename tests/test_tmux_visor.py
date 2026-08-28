@@ -4,6 +4,69 @@ import unittest
 import tmux_visor
 
 
+class Screen:
+    """Minimal curses window stub that records drawn strings."""
+
+    def __init__(self, keys=(10,), size=(24, 80)):
+        self.lines = []
+        self.size = size
+        self._keys = list(keys)
+
+    def keypad(self, _enabled):
+        pass
+
+    def timeout(self, _milliseconds):
+        pass
+
+    def erase(self):
+        pass
+
+    def getmaxyx(self):
+        return self.size
+
+    def addnstr(self, row, col, text, _width, style=0):
+        self.lines.append((row, col, text, style))
+
+    def refresh(self):
+        pass
+
+    def getch(self):
+        return self._keys.pop(0) if self._keys else ord("q")
+
+    def move(self, _row, _col):
+        pass
+
+    def clrtoeol(self):
+        pass
+
+    def getstr(self, _row, _col, _max_length):
+        return b"new work"
+
+
+def run_dashboard(screen, sessions_output=None, previews=None, initial=None):
+    """Run one dashboard pass with tmux stubbed out, restoring module state."""
+
+    def run(command):
+        if command[:3] == ["tmux", "list-panes", "-a"]:
+            return sessions_output if sessions_output is not None else "main\t0\tshell\t%1\t1\t0\n"
+        if command[:2] == ["tmux", "capture-pane"]:
+            return previews.get(command[command.index("-t") + 1], "preview\n") if previews else "preview\n"
+        raise AssertionError(f"unexpected command: {command}")
+
+    original_curs_set = tmux_visor.curses.curs_set
+    original_initialize_palette = tmux_visor.initialize_palette
+    original_run_tmux = tmux_visor.run_tmux
+    try:
+        tmux_visor.curses.curs_set = lambda _visibility: None
+        tmux_visor.initialize_palette = lambda: tmux_visor.palette_for_colors(False)
+        tmux_visor.run_tmux = run
+        return tmux_visor.dashboard(screen, initial)
+    finally:
+        tmux_visor.curses.curs_set = original_curs_set
+        tmux_visor.initialize_palette = original_initialize_palette
+        tmux_visor.run_tmux = original_run_tmux
+
+
 class TmuxVisorModuleTests(unittest.TestCase):
     def test_dashboard_module_exists(self):
         self.assertTrue(Path(__file__).parents[1].joinpath("tmux_visor.py").is_file())
@@ -44,10 +107,29 @@ class TmuxVisorModuleTests(unittest.TestCase):
             calls.append(command)
             return "one\ntwo\n"
 
-        preview = tmux_visor.load_preview("%7", run)
+        preview = tmux_visor.load_preview("%7", run, 15)
 
-        self.assertEqual(calls, [["tmux", "capture-pane", "-p", "-e", "-t", "%7", "-S", "-15"]])
+        self.assertEqual(
+            calls,
+            [["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%7", "-S", "-17"]],
+        )
         self.assertEqual(preview, ["one", "two"])
+
+    def test_load_preview_returns_only_the_requested_tail(self):
+        def run(_command):
+            return "\n".join(f"line{i}" for i in range(1, 21)) + "\n"
+
+        preview = tmux_visor.load_preview("%7", run, 5)
+
+        self.assertEqual(preview, ["line16", "line17", "line18", "line19", "line20"])
+
+    def test_load_preview_offset_freezes_the_window_above_the_tail(self):
+        def run(_command):
+            return "\n".join(f"line{i}" for i in range(1, 21)) + "\n"
+
+        preview = tmux_visor.load_preview("%7", run, 5, offset=3)
+
+        self.assertEqual(preview, ["line13", "line14", "line15", "line16", "line17"])
 
     def test_attach_command_targets_the_session_name(self):
         session = tmux_visor.Session("work agent", "0", "shell", "%2", False)
@@ -57,100 +139,67 @@ class TmuxVisorModuleTests(unittest.TestCase):
     def test_new_session_command_targets_the_prompted_name(self):
         self.assertEqual(tmux_visor.new_session_command("work agent"), ["tmux", "new-session", "-s", "work agent"])
 
+    def test_compute_columns_fits_as_many_columns_as_possible(self):
+        self.assertEqual(tmux_visor.compute_columns(5, 100), (4, 24))
+        self.assertEqual(tmux_visor.compute_columns(2, 200), (2, 99))
+        self.assertEqual(tmux_visor.compute_columns(10, 55), (2, 27))
+        self.assertEqual(tmux_visor.compute_columns(5, 20), (0, 0))
+        self.assertEqual(tmux_visor.compute_columns(0, 100), (0, 0))
+
+    def test_clamp_window_keeps_selection_visible_with_minimal_movement(self):
+        self.assertEqual(tmux_visor.clamp_window(0, 5, 3, 10), 3)
+        self.assertEqual(tmux_visor.clamp_window(3, 4, 3, 10), 3)
+        self.assertEqual(tmux_visor.clamp_window(0, 9, 3, 10), 7)
+        self.assertEqual(tmux_visor.clamp_window(7, 0, 3, 10), 0)
+        self.assertEqual(tmux_visor.clamp_window(0, 0, 5, 2), 0)
+
+    def test_session_rows_include_marker_dot_and_location(self):
+        session = tmux_visor.Session("build", "1", "api", "%5", True)
+
+        self.assertEqual(tmux_visor.session_row(session, selected=True), "▸ ● build")
+        self.assertEqual(tmux_visor.session_row(session, selected=False), "  ● build")
+        self.assertEqual(tmux_visor.session_window_label(session), "1:api")
+        self.assertEqual(tmux_visor.session_label(session, selected=True), "▸ ● build  1:api")
+
+    def test_unattached_sessions_show_a_hollow_dot(self):
+        session = tmux_visor.Session("review", "0", "shell", "%9", False)
+
+        self.assertEqual(tmux_visor.session_row(session, selected=False), "  ○ review")
+
     def test_dashboard_n_prompts_for_a_new_session_name(self):
-        class Screen:
-            def __init__(self):
-                self.timeout_values = []
-                self.prompts = []
+        screen = Screen(keys=[ord("n")])
+        screen.echo = None
 
-            def keypad(self, _enabled):
-                pass
-
-            def timeout(self, milliseconds):
-                self.timeout_values.append(milliseconds)
-
-            def erase(self):
-                pass
-
-            def getmaxyx(self):
-                return (24, 80)
-
-            def addnstr(self, row, _column, text, _width, style=0):
-                self.prompts.append((row, text, style))
-
-            def refresh(self):
-                pass
-
-            def getch(self):
-                return ord("n")
-
-            def move(self, _row, _column):
-                pass
-
-            def clrtoeol(self):
-                pass
-
-            def getstr(self, _row, _column, _max_length):
-                return b"new work"
-
-        def run(command):
-            if command[:3] == ["tmux", "list-panes", "-a"]:
-                return "existing\t0\tshell\t%1\t1\t0\n"
-            if command[:2] == ["tmux", "capture-pane"]:
-                return "preview\n"
-            raise AssertionError(f"unexpected command: {command}")
-
-        original_curs_set = tmux_visor.curses.curs_set
         original_echo = tmux_visor.curses.echo
         original_noecho = tmux_visor.curses.noecho
-        original_initialize_palette = tmux_visor.initialize_palette
-        original_run_tmux = tmux_visor.run_tmux
         try:
-            tmux_visor.curses.curs_set = lambda _visibility: None
             tmux_visor.curses.echo = lambda: None
             tmux_visor.curses.noecho = lambda: None
-            tmux_visor.initialize_palette = lambda: tmux_visor.palette_for_colors(False)
-            tmux_visor.run_tmux = run
-
-            action = tmux_visor.dashboard(Screen())
+            action = run_dashboard(screen)
         finally:
-            tmux_visor.curses.curs_set = original_curs_set
             tmux_visor.curses.echo = original_echo
             tmux_visor.curses.noecho = original_noecho
-            tmux_visor.initialize_palette = original_initialize_palette
-            tmux_visor.run_tmux = original_run_tmux
 
         self.assertEqual(action, tmux_visor.NewSession("new work"))
+        self.assertTrue(any(text.startswith("New session name: ") for _row, _col, text, _style in screen.lines))
 
     def test_dashboard_initially_selects_matching_session_name(self):
-        class Screen:
-            def keypad(self, _enabled):
-                pass
+        screen = Screen(keys=[10])
+        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
 
-            def timeout(self, _milliseconds):
-                pass
+        session = run_dashboard(screen, sessions_output=output, previews={"%2": "chosen\n"}, initial="second")
 
-            def erase(self):
-                pass
+        self.assertEqual(session.name, "second")
 
-            def getmaxyx(self):
-                return (24, 80)
-
-            def addnstr(self, *_args):
-                pass
-
-            def refresh(self):
-                pass
-
-            def getch(self):
-                return 10
-
+    def test_dashboard_captures_the_selected_pane_for_preview_columns(self):
         calls = []
+        screen = Screen(keys=[10])
+        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
 
         def run(command):
             calls.append(command)
             if command[:3] == ["tmux", "list-panes", "-a"]:
-                return "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
+                return output
             if command[:2] == ["tmux", "capture-pane"]:
                 return "preview\n"
             raise AssertionError(f"unexpected command: {command}")
@@ -162,71 +211,65 @@ class TmuxVisorModuleTests(unittest.TestCase):
             tmux_visor.curses.curs_set = lambda _visibility: None
             tmux_visor.initialize_palette = lambda: tmux_visor.palette_for_colors(False)
             tmux_visor.run_tmux = run
-
-            session = tmux_visor.dashboard(Screen(), "second")
-        finally:
-            tmux_visor.curses.curs_set = original_curs_set
-            tmux_visor.initialize_palette = original_initialize_palette
-            tmux_visor.run_tmux = original_run_tmux
-
-        self.assertEqual(session.name, "second")
-        self.assertIn(["tmux", "capture-pane", "-p", "-e", "-t", "%2", "-S", "-15"], calls)
-
-    def test_dashboard_draws_restored_selection_when_list_is_shorter_than_sessions(self):
-        class Screen:
-            def __init__(self):
-                self.lines = []
-
-            def keypad(self, _enabled):
-                pass
-
-            def timeout(self, _milliseconds):
-                pass
-
-            def erase(self):
-                pass
-
-            def getmaxyx(self):
-                return (6, 80)
-
-            def addnstr(self, row, _column, text, _width, style=0):
-                self.lines.append((row, text, style))
-
-            def refresh(self):
-                pass
-
-            def getch(self):
-                return 10
-
-        def run(command):
-            if command[:3] == ["tmux", "list-panes", "-a"]:
-                return "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
-            if command[:2] == ["tmux", "capture-pane"]:
-                return "preview\n"
-            raise AssertionError(f"unexpected command: {command}")
-
-        screen = Screen()
-        original_curs_set = tmux_visor.curses.curs_set
-        original_initialize_palette = tmux_visor.initialize_palette
-        original_run_tmux = tmux_visor.run_tmux
-        try:
-            tmux_visor.curses.curs_set = lambda _visibility: None
-            tmux_visor.initialize_palette = lambda: tmux_visor.palette_for_colors(False)
-            tmux_visor.run_tmux = run
-
             tmux_visor.dashboard(screen, "second")
         finally:
             tmux_visor.curses.curs_set = original_curs_set
             tmux_visor.initialize_palette = original_initialize_palette
             tmux_visor.run_tmux = original_run_tmux
 
-        self.assertIn((3, "* second  0:shell", tmux_visor.curses.A_BOLD), screen.lines)
+        # Height 24 leaves 19 preview rows; two columns are captured live.
+        self.assertIn(["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%1", "-S", "-23"], calls)
+        self.assertIn(["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%2", "-S", "-23"], calls)
 
-    def test_session_label_includes_selection_marker_and_location(self):
-        session = tmux_visor.Session("build", "1", "api", "%5", True)
+    def test_dashboard_highlights_the_selected_row_and_column(self):
+        screen = Screen(keys=[10], size=(24, 100))
+        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t1\n"
 
-        self.assertEqual(tmux_visor.session_label(session, selected=True), "* build  1:api")
-        self.assertEqual(tmux_visor.session_label(session, selected=False), "  build  1:api")
+        run_dashboard(screen, sessions_output=output, initial="second")
+
+        selected_rows = [text for row, col, text, _style in screen.lines if col == 0 and 2 <= row]
+        self.assertTrue(any(text.startswith("▸ ● second") for text in selected_rows))
+        selected_header = [
+            text for row, _col, text, style in screen.lines if row == 2 and "▸ second" in text and style
+        ]
+        self.assertTrue(selected_header)
+
+    def test_selected_preview_column_is_enclosed_by_a_border(self):
+        screen = Screen()
+        session = tmux_visor.Session("work", "0", "shell", "%1", False)
+
+        tmux_visor.draw_preview_column(
+            screen,
+            tmux_visor.palette_for_colors(False),
+            session,
+            True,
+            col=10,
+            width=20,
+            row_header=2,
+            row_text_top=4,
+            row_bottom=8,
+            lines=["preview"],
+            offset=0,
+        )
+
+        drawn = {(row, col): text for row, col, text, _style in screen.lines}
+        self.assertTrue(drawn[(2, 10)].startswith("╭"))
+        self.assertEqual(drawn[(3, 10)], "│")
+        self.assertEqual(drawn[(3, 29)], "│")
+        self.assertEqual(drawn[(8, 10)], "╰" + "─" * 18 + "╯")
+        self.assertEqual(drawn[(7, 11)], "preview")
+
+    def test_dashboard_reports_scrolled_preview_state(self):
+        screen = Screen(keys=[tmux_visor.curses.KEY_PPAGE, 10])
+
+        action = run_dashboard(screen)
+
+        self.assertEqual(action.name, "main")
+        states = [text for _row, _col, text, _style in screen.lines if "1/1" in text]
+        self.assertTrue(any("↑ scrolled" in text for text in states))
+
+    def test_dashboard_quit_key_returns_none(self):
+        self.assertIsNone(run_dashboard(Screen(keys=[ord("q")])))
 
     def test_main_returns_to_dashboard_after_attached_session_detaches(self):
         session = tmux_visor.Session("work", "0", "shell", "%2", False)
@@ -309,11 +352,10 @@ class TmuxVisorModuleTests(unittest.TestCase):
     def test_monochrome_palette_uses_no_color_pairs(self):
         palette = tmux_visor.palette_for_colors(False)
 
-        self.assertEqual(palette.title, 0)
-        self.assertEqual(palette.selected, 0)
-        self.assertEqual(palette.attached, 0)
-        self.assertEqual(palette.hint, 0)
-        self.assertEqual(palette.error, 0)
+        self.assertEqual(
+            (palette.title, palette.selected, palette.attached, palette.hint, palette.error, palette.dim),
+            (0, 0, 0, 0, 0, 0),
+        )
 
     def test_color_palette_assigns_distinct_semantic_pairs(self):
         palette = tmux_visor.palette_for_colors(True)
@@ -325,10 +367,11 @@ class TmuxVisorModuleTests(unittest.TestCase):
                 palette.attached,
                 palette.hint,
                 palette.error,
+                palette.dim,
                 palette.preview_user,
                 palette.preview_assistant,
             ),
-            (1, 2, 3, 4, 5, 6, 7),
+            (1, 2, 3, 4, 5, 6, 7, 8),
         )
 
     def test_ansi_segments_strip_sgr_codes_and_apply_color_attributes(self):
@@ -349,6 +392,11 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
     def test_ansi_segments_preserve_text_when_colors_are_disabled(self):
         self.assertEqual(tmux_visor.ansi_segments("\x1b[32mgreen\x1b[0m", 0, False), [("green", 0)])
+
+    def test_strip_sgr_removes_osc_and_other_escape_sequences(self):
+        line = "\x1b]8;;http://example.com\x1b\\link\x1b]8;;\x1b\\\x1b[31mred\x1b[0m\x1b[2K"
+
+        self.assertEqual(tmux_visor.strip_sgr(line), "linkred")
 
     def test_preview_roles_continue_until_next_role_header(self):
         lines = [
