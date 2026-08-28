@@ -112,7 +112,14 @@ class NewSession:
     name: str
 
 
-DashboardAction = Session | NewSession | None
+@dataclass(frozen=True)
+class KillSession:
+    """A confirmed request to terminate a named tmux session."""
+
+    name: str
+
+
+DashboardAction = Session | NewSession | KillSession | None
 
 
 def load_sessions(run: Callable[[list[str]], str]) -> list[Session]:
@@ -145,6 +152,11 @@ def attach_command(session: Session) -> list[str]:
 def new_session_command(name: str) -> list[str]:
     """Build the command used to start a named session."""
     return ["tmux", "new-session", "-s", name]
+
+
+def kill_session_command(session: Session | KillSession) -> list[str]:
+    """Build the command used to terminate a selected session."""
+    return ["tmux", "kill-session", "-t", session.name]
 
 
 def load_preview(pane_id: str, run: Callable[[list[str]], str], lines: int, offset: int = 0) -> list[str]:
@@ -294,6 +306,15 @@ def clamp_window(start: int, selected: int, window_size: int, total: int) -> int
     if total <= window_size:
         return 0
     return min(max(start, selected - window_size + 1), min(selected, total - window_size))
+
+
+def confirm_kill_session(screen: curses.window, palette: Palette, name: str) -> bool:
+    """Ask whether to terminate a session; Enter accepts the default Yes."""
+    height, width = screen.getmaxyx()
+    prompt = f'Kill session "{name}"? (Y/n) '
+    add_text(screen, height - 1, 0, prompt, width - 1, curses.A_BOLD | color_attribute(palette.error))
+    screen.refresh()
+    return screen.getch() in (curses.KEY_ENTER, 10, 13, ord("y"), ord("Y"))
 
 
 def prompt_session_name(screen: curses.window, palette: Palette) -> str | None:
@@ -539,7 +560,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 state += " · live"
         draw_status_bar(
             screen, palette, width, height - 1,
-            "↑/↓ jk select · ↵ attach · n new · PgUp/[ ] scroll · L live · g/G ends · r refresh · q quit",
+            "←/→ ↑/↓ j select · ↵ attach · n new · k kill · PgUp/[ ] scroll · L live · g/G ends · r refresh · q quit",
             state,
         )
 
@@ -549,9 +570,9 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
         for key in keys:
             if key in (ord("q"), 27):
                 return None
-            if key in (curses.KEY_UP, ord("k")) and sessions:
+            if key in (curses.KEY_UP, curses.KEY_LEFT) and sessions:
                 selected = max(0, selected - 1)
-            elif key in (curses.KEY_DOWN, ord("j")) and sessions:
+            elif key in (curses.KEY_DOWN, curses.KEY_RIGHT, ord("j")) and sessions:
                 selected = min(len(sessions) - 1, selected + 1)
             elif key in (curses.KEY_HOME, ord("g")) and sessions:
                 selected = 0
@@ -570,6 +591,10 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 name = prompt_session_name(screen, palette)
                 if name:
                     return NewSession(name)
+            elif key == ord("k") and sessions:
+                session = sessions[selected]
+                if confirm_kill_session(screen, palette, session.name):
+                    return KillSession(session.name)
             elif key in (curses.KEY_ENTER, 10, 13) and sessions:
                 return sessions[selected]
             # Timeout and r both cause the next loop to reload tmux state.
@@ -589,6 +614,8 @@ def main() -> int:
         last_selected_name = action.name
         if isinstance(action, NewSession):
             subprocess.run(new_session_command(action.name))
+        elif isinstance(action, KillSession):
+            subprocess.run(kill_session_command(action))
         else:
             subprocess.run(attach_command(action), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

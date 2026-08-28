@@ -139,6 +139,21 @@ class TmuxVisorModuleTests(unittest.TestCase):
     def test_new_session_command_targets_the_prompted_name(self):
         self.assertEqual(tmux_visor.new_session_command("work agent"), ["tmux", "new-session", "-s", "work agent"])
 
+    def test_kill_session_command_targets_the_selected_session_name(self):
+        session = tmux_visor.Session("work agent", "0", "shell", "%2", False)
+
+        self.assertEqual(tmux_visor.kill_session_command(session), ["tmux", "kill-session", "-t", "work agent"])
+
+    def test_dashboard_k_confirms_and_kills_the_selected_session_by_default(self):
+        action = run_dashboard(Screen(keys=[ord("k"), 10]))
+
+        self.assertEqual(action, tmux_visor.KillSession("main"))
+
+    def test_dashboard_k_can_be_cancelled(self):
+        action = run_dashboard(Screen(keys=[ord("k"), ord("n")]))
+
+        self.assertIsNone(action)
+
     def test_compute_columns_fits_as_many_columns_as_possible(self):
         self.assertEqual(tmux_visor.compute_columns(5, 100), (4, 24))
         self.assertEqual(tmux_visor.compute_columns(2, 200), (2, 99))
@@ -220,6 +235,14 @@ class TmuxVisorModuleTests(unittest.TestCase):
         # Height 24 leaves 19 preview rows; two columns are captured live.
         self.assertIn(["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%1", "-S", "-23"], calls)
         self.assertIn(["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%2", "-S", "-23"], calls)
+
+    def test_dashboard_right_arrow_selects_the_next_session(self):
+        screen = Screen(keys=[tmux_visor.curses.KEY_RIGHT, 10])
+        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
+
+        action = run_dashboard(screen, sessions_output=output)
+
+        self.assertEqual(action.name, "second")
 
     def test_dashboard_highlights_the_selected_row_and_column(self):
         screen = Screen(keys=[10], size=(24, 100))
@@ -348,6 +371,30 @@ class TmuxVisorModuleTests(unittest.TestCase):
             tmux_visor.subprocess.run = original_run
 
         self.assertEqual(run_calls, [(["tmux", "new-session", "-s", "new work"], {})])
+
+    def test_main_kills_a_confirmed_session_and_reopens_dashboard(self):
+        session = tmux_visor.KillSession("work")
+        selections = [session, None]
+        run_calls = []
+
+        def wrapper(_dashboard, *_args):
+            return selections.pop(0)
+
+        def run(command, **kwargs):
+            run_calls.append((command, kwargs))
+
+        original_wrapper = tmux_visor.curses.wrapper
+        original_run = tmux_visor.subprocess.run
+        try:
+            tmux_visor.curses.wrapper = wrapper
+            tmux_visor.subprocess.run = run
+
+            self.assertEqual(tmux_visor.main(), 0)
+        finally:
+            tmux_visor.curses.wrapper = original_wrapper
+            tmux_visor.subprocess.run = original_run
+
+        self.assertEqual(run_calls, [(["tmux", "kill-session", "-t", "work"], {})])
 
     def test_monochrome_palette_uses_no_color_pairs(self):
         palette = tmux_visor.palette_for_colors(False)
