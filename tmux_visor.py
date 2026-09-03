@@ -500,6 +500,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
     sessions: list[Session] = []
     selected_name = initial_selected_name
     error = ""
+    error_held = False
     reload_sessions = True
 
     def drain_keys(first: int) -> list[int]:
@@ -524,7 +525,8 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 selected_name = sessions[selected].name
             try:
                 sessions = load_sessions(run_tmux)
-                error = ""
+                if not error_held:
+                    error = ""
                 if selected_name:
                     selected = next((i for i, item in enumerate(sessions) if item.name == selected_name), selected)
                 selected = min(selected, max(len(sessions) - 1, 0))
@@ -594,6 +596,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
         reload_sessions = True
         keys = drain_keys(screen.getch())
         for key in keys:
+            error_held = False
             if key in (ord("q"), 27):
                 return None
             if key in (curses.KEY_UP, curses.KEY_LEFT) and sessions:
@@ -628,6 +631,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                         run_tmux(clear_waiting_command(session))
                     except RuntimeError as exc:
                         error = str(exc)
+                        error_held = True
                         reload_sessions = False
                         continue
                 return session

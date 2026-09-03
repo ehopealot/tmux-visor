@@ -427,6 +427,25 @@ class TmuxVisorModuleTests(unittest.TestCase):
         self.assertFalse(any(command[:2] == ["tmux", "attach-session"] for command in calls))
         self.assertTrue(any("tmux: cannot clear waiting state" in text for _row, _col, text, _style in screen.lines))
 
+    def test_dashboard_holds_clear_waiting_error_until_a_key_is_pressed(self):
+        waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+
+        def run(command):
+            if command[:3] == ["tmux", "list-panes", "-a"]:
+                return "waiting\t0\tshell\t%2\t1\t0\t1\n"
+            if command[:2] == ["tmux", "capture-pane"]:
+                return "preview\n"
+            if command == tmux_visor.clear_waiting_command(waiting):
+                raise RuntimeError("cannot clear waiting state")
+            raise AssertionError(f"unexpected command: {command}")
+
+        screen = Screen(keys=[10, -1, -1, ord("q")])
+        action = run_dashboard(screen, tmux_run=run)
+
+        self.assertIsNone(action)
+        errors = [text for _row, _col, text, _style in screen.lines if "tmux: cannot clear waiting state" in text]
+        self.assertGreaterEqual(len(errors), 2)
+
     def test_dashboard_reports_scrolled_preview_state(self):
         screen = Screen(keys=[tmux_visor.curses.KEY_PPAGE, 10])
 
