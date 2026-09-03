@@ -515,6 +515,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                     break
                 keys.append(extra)
             screen.nodelay(False)
+            screen.timeout(REFRESH_MS)
         except AttributeError:
             pass
         return keys

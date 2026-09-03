@@ -43,6 +43,27 @@ class Screen:
         return b"new work"
 
 
+class DrainScreen(Screen):
+    """Screen stub that models the temporary nodelay mode used by key draining."""
+
+    def __init__(self, keys=(10,), size=(24, 80)):
+        super().__init__(keys, size)
+        self.input_modes = []
+        self._nodelay = False
+
+    def timeout(self, milliseconds):
+        self.input_modes.append(("timeout", milliseconds))
+
+    def nodelay(self, enabled):
+        self._nodelay = enabled
+        self.input_modes.append(("nodelay", enabled))
+
+    def getch(self):
+        if self._keys:
+            return self._keys.pop(0)
+        return -1 if self._nodelay else ord("q")
+
+
 def run_dashboard(screen, sessions_output=None, previews=None, initial=None, palette=None, tmux_run=None):
     """Run one dashboard pass with tmux stubbed out, restoring module state."""
 
@@ -87,6 +108,11 @@ class TmuxVisorModuleTests(unittest.TestCase):
                 tmux_visor.Session("review", "0", "shell", "%9", False, False),
             ],
         )
+
+    def test_parses_empty_waiting_option_as_not_waiting(self):
+        sessions = tmux_visor.parse_active_panes("main\t0\tshell\t%1\t1\t0\t\n")
+
+        self.assertEqual(sessions, [tmux_visor.Session("main", "0", "shell", "%1", False, False)])
 
     def test_load_sessions_uses_tmux_active_pane_format(self):
         calls = []
@@ -260,6 +286,21 @@ class TmuxVisorModuleTests(unittest.TestCase):
         action = run_dashboard(screen, sessions_output=output)
 
         self.assertEqual(action.name, "second")
+
+    def test_dashboard_restores_refresh_timeout_after_draining_an_arrow_key(self):
+        screen = DrainScreen(keys=[tmux_visor.curses.KEY_RIGHT, -1, ord("q"), -1])
+
+        run_dashboard(screen)
+
+        self.assertEqual(
+            screen.input_modes[:4],
+            [
+                ("timeout", tmux_visor.REFRESH_MS),
+                ("nodelay", True),
+                ("nodelay", False),
+                ("timeout", tmux_visor.REFRESH_MS),
+            ],
+        )
 
     def test_dashboard_highlights_the_selected_row_and_column(self):
         screen = Screen(keys=[10], size=(24, 100))
