@@ -401,16 +401,17 @@ class TmuxVisorModuleTests(unittest.TestCase):
         self.assertEqual(waiting_list.lines, normal_list.lines)
         self.assertEqual(waiting_preview.lines, normal_preview.lines)
 
-    def test_selected_waiting_session_keeps_selected_rendering_and_waiting_state(self):
+    def test_selected_waiting_session_blinks_its_list_row_but_not_preview(self):
         original_color_pair = tmux_visor.curses.color_pair
         try:
             tmux_visor.curses.color_pair = lambda pair: pair * 100
             palette = tmux_visor.Palette(1, 2, 3, 4, 5, 6, 7, 8, waiting=9)
             normal = tmux_visor.Session("waiting", "0", "shell", "%2", False)
             waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
-            normal_list, waiting_list = Screen(), Screen()
+            normal_list, visible_waiting_list, hidden_waiting_list = Screen(), Screen(), Screen()
             tmux_visor.draw_session_list(normal_list, palette, [normal], 0, 2, 2, 24, 0, blink_on=True)
-            tmux_visor.draw_session_list(waiting_list, palette, [waiting], 0, 2, 2, 24, 0, blink_on=True)
+            tmux_visor.draw_session_list(visible_waiting_list, palette, [waiting], 0, 2, 2, 24, 0, blink_on=True)
+            tmux_visor.draw_session_list(hidden_waiting_list, palette, [waiting], 0, 2, 2, 24, 0, blink_on=False)
             normal_preview, waiting_preview = Screen(), Screen()
             tmux_visor.draw_preview_column(
                 normal_preview, palette, normal, True, 10, 20, 2, 4, 8, ["preview"], 0, blink_on=True,
@@ -422,9 +423,10 @@ class TmuxVisorModuleTests(unittest.TestCase):
             tmux_visor.curses.color_pair = original_color_pair
 
         self.assertTrue(waiting.waiting)
-        self.assertEqual(waiting_list.lines, normal_list.lines)
+        self.assertNotEqual(visible_waiting_list.lines, normal_list.lines)
+        self.assertEqual({style for _row, _col, _text, style in visible_waiting_list.lines}, {900})
+        self.assertEqual(hidden_waiting_list.lines, normal_list.lines)
         self.assertEqual(waiting_preview.lines, normal_preview.lines)
-        self.assertNotIn(900, [style for _row, _col, _text, style in waiting_list.lines])
 
     def test_dashboard_clears_waiting_state_before_returning_selected_session(self):
         waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
@@ -486,6 +488,23 @@ class TmuxVisorModuleTests(unittest.TestCase):
         self.assertIsNone(action)
         errors = [text for _row, _col, text, _style in screen.lines if "tmux: cannot clear waiting state" in text]
         self.assertGreaterEqual(len(errors), 2)
+
+    def test_dashboard_renders_clear_error_before_processing_drained_followup_key(self):
+        waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+
+        def run(command):
+            if command[:3] == ["tmux", "list-panes", "-a"]:
+                return "waiting\t0\tshell\t%2\t1\t0\t1\n"
+            if command[:2] == ["tmux", "capture-pane"]:
+                return "preview\n"
+            if command == tmux_visor.clear_waiting_command(waiting):
+                raise RuntimeError("cannot clear waiting state")
+            raise AssertionError(f"unexpected command: {command}")
+
+        screen = DrainScreen(keys=[10, ord("q"), -1, ord("q"), -1])
+
+        self.assertIsNone(run_dashboard(screen, tmux_run=run))
+        self.assertTrue(any("tmux: cannot clear waiting state" in text for _row, _col, text, _style in screen.lines))
 
     def test_dashboard_reports_scrolled_preview_state(self):
         screen = Screen(keys=[tmux_visor.curses.KEY_PPAGE, 10])

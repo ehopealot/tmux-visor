@@ -62,7 +62,7 @@ Use the existing `Screen` stub plus a synthetic `Palette` with distinct selected
 
 - an unselected waiting session at a visible blink frame gets a blue menu/list row and blue preview box;
 - the same session at a hidden frame has normal unselected rendering;
-- a selected waiting session gets only normal selected styling, not waiting styling;
+- a selected waiting session continues to blink in its list/menu row while its preview remains normally selected;
 - dashboard Enter invokes the unset command before returning the selected waiting `Session`.
 
 **Step 2: Run the test to verify it fails**
@@ -75,7 +75,7 @@ Expected: draw functions do not accept blink state and Enter does not clear wait
 
 **Step 3: Write the minimal implementation**
 
-Add a bright-blue `waiting` color pair. Derive `blink_on` from the existing `spin` and 400 ms refresh cadence. Pass it into `draw_session_list` and `draw_preview_column`. For an unfocused `session.waiting and blink_on`, style the full list/menu row blue and draw a blue border. At hidden frames use normal unselected rendering. Selected state always wins visually and only suppresses blinking; it does not mutate shared state.
+Add a bright-blue `waiting` color pair. Derive `blink_on` from the existing `spin` and 400 ms refresh cadence. Pass it into `draw_session_list` and `draw_preview_column`. For an unfocused `session.waiting and blink_on`, style the full list/menu row blue and draw a blue border. At hidden frames use normal unselected rendering. A selected waiting session also alternates its list/menu row blue and normal selected styling, while its preview keeps the normal selected border. This visual state never mutates shared state.
 
 On Enter, call `run_tmux(clear_waiting_command(session))` only when the selected session is waiting. If that fails, keep the dashboard open, show the existing error path, and do not attach.
 

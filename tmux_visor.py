@@ -403,7 +403,11 @@ def draw_session_list(
         row = top + offset
         is_selected = index == selected
         if is_selected:
-            style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+            style = (
+                color_attribute(palette.waiting)
+                if session.waiting and blink_on
+                else curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+            )
             add_text(screen, row, 0, session_row(session, True).ljust(width - 1)[: width - 1], width - 1, style)
             label = session_window_label(session)
             add_text(screen, row, max(0, width - len(label) - 1), label, len(label), style)
@@ -596,8 +600,9 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
         spin += 1
         reload_sessions = True
         keys = drain_keys(screen.getch())
-        for key in keys:
+        if keys:
             error_held = False
+        for key in keys:
             if key in (ord("q"), 27):
                 return None
             if key in (curses.KEY_UP, curses.KEY_LEFT) and sessions:
@@ -634,7 +639,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                         error = str(exc)
                         error_held = True
                         reload_sessions = False
-                        continue
+                        break
                 return session
             # Timeout and r both cause the next loop to reload tmux state.
 
