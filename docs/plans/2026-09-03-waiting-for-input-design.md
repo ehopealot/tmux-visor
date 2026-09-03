@@ -21,11 +21,12 @@ lifecycle and avoids a daemon, socket, or temporary-file cleanup protocol.
 
 ## Standalone `tv` behavior
 
-`tv` adds a `waiting` property to each discovered session and a blue outline
-color to its palette. On its existing 400 ms refresh loop, a waiting session
-that is not focused alternates between drawing and omitting a blue preview
-outline. The selected session always draws its normal selection outline
-instead; focus only suppresses the animation and does not clear shared state.
+`tv` adds a `waiting` property to each discovered session and blue waiting
+colors to its palette. On its existing 400 ms refresh loop, a waiting session
+that is not focused alternates between drawing and omitting both its blue
+preview outline and blue session-list/menu-row treatment. The selected session
+always draws its normal selection outline and list-row style instead; focus
+only suppresses the animation and does not clear shared state.
 
 When Enter activates the selected session, `tv` clears that session's tmux
 option before returning the existing attach/switch action. If focus moves away
