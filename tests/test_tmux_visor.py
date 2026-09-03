@@ -43,7 +43,7 @@ class Screen:
         return b"new work"
 
 
-def run_dashboard(screen, sessions_output=None, previews=None, initial=None):
+def run_dashboard(screen, sessions_output=None, previews=None, initial=None, palette=None, tmux_run=None):
     """Run one dashboard pass with tmux stubbed out, restoring module state."""
 
     def run(command):
@@ -58,8 +58,8 @@ def run_dashboard(screen, sessions_output=None, previews=None, initial=None):
     original_run_tmux = tmux_visor.run_tmux
     try:
         tmux_visor.curses.curs_set = lambda _visibility: None
-        tmux_visor.initialize_palette = lambda: tmux_visor.palette_for_colors(False)
-        tmux_visor.run_tmux = run
+        tmux_visor.initialize_palette = lambda: palette or tmux_visor.palette_for_colors(False)
+        tmux_visor.run_tmux = tmux_run or run
         return tmux_visor.dashboard(screen, initial)
     finally:
         tmux_visor.curses.curs_set = original_curs_set
@@ -299,6 +299,134 @@ class TmuxVisorModuleTests(unittest.TestCase):
         self.assertEqual(drawn[(8, 10)], "╰" + "─" * 18 + "╯")
         self.assertEqual(drawn[(7, 11)], "preview")
 
+    def test_visible_waiting_session_uses_waiting_color_for_its_list_row_and_preview_box(self):
+        original_color_pair = tmux_visor.curses.color_pair
+        try:
+            tmux_visor.curses.color_pair = lambda pair: pair * 100
+            palette = tmux_visor.Palette(1, 2, 3, 4, 5, 6, 7, 8, waiting=9)
+            normal = tmux_visor.Session("normal", "0", "shell", "%1", False)
+            waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+            list_screen = Screen()
+            tmux_visor.draw_session_list(
+                list_screen, palette, [normal, waiting], selected=0,
+                row_top=2, row_bottom=3, width=24, list_start=0, blink_on=True,
+            )
+            preview_screen = Screen()
+            tmux_visor.draw_preview_column(
+                preview_screen, palette, waiting, False, col=10, width=20,
+                row_header=2, row_text_top=4, row_bottom=8, lines=["preview"], offset=0,
+                blink_on=True,
+            )
+        finally:
+            tmux_visor.curses.color_pair = original_color_pair
+
+        waiting_row_styles = [style for row, _col, _text, style in list_screen.lines if row == 3]
+        self.assertTrue(waiting_row_styles)
+        self.assertEqual(set(waiting_row_styles), {900})
+        preview = {(row, col): (text, style) for row, col, text, style in preview_screen.lines}
+        self.assertEqual(preview[(2, 10)][1], 900)
+        self.assertEqual(preview[(8, 10)][1], 900)
+        for row in range(3, 8):
+            self.assertEqual(preview[(row, 10)][1], 900)
+            self.assertEqual(preview[(row, 29)][1], 900)
+
+    def test_hidden_waiting_session_matches_normal_unselected_rendering(self):
+        original_color_pair = tmux_visor.curses.color_pair
+        try:
+            tmux_visor.curses.color_pair = lambda pair: pair * 100
+            palette = tmux_visor.Palette(1, 2, 3, 4, 5, 6, 7, 8, waiting=9)
+            selected = tmux_visor.Session("selected", "0", "shell", "%1", False)
+            normal = tmux_visor.Session("waiting", "0", "shell", "%2", False)
+            waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+            normal_list, waiting_list = Screen(), Screen()
+            tmux_visor.draw_session_list(
+                normal_list, palette, [selected, normal], 0, 2, 3, 24, 0, blink_on=False,
+            )
+            tmux_visor.draw_session_list(
+                waiting_list, palette, [selected, waiting], 0, 2, 3, 24, 0, blink_on=False,
+            )
+            normal_preview, waiting_preview = Screen(), Screen()
+            tmux_visor.draw_preview_column(
+                normal_preview, palette, normal, False, 10, 20, 2, 4, 8, ["preview"], 0,
+                blink_on=False,
+            )
+            tmux_visor.draw_preview_column(
+                waiting_preview, palette, waiting, False, 10, 20, 2, 4, 8, ["preview"], 0,
+                blink_on=False,
+            )
+        finally:
+            tmux_visor.curses.color_pair = original_color_pair
+
+        self.assertEqual(waiting_list.lines, normal_list.lines)
+        self.assertEqual(waiting_preview.lines, normal_preview.lines)
+
+    def test_selected_waiting_session_keeps_selected_rendering_and_waiting_state(self):
+        original_color_pair = tmux_visor.curses.color_pair
+        try:
+            tmux_visor.curses.color_pair = lambda pair: pair * 100
+            palette = tmux_visor.Palette(1, 2, 3, 4, 5, 6, 7, 8, waiting=9)
+            normal = tmux_visor.Session("waiting", "0", "shell", "%2", False)
+            waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+            normal_list, waiting_list = Screen(), Screen()
+            tmux_visor.draw_session_list(normal_list, palette, [normal], 0, 2, 2, 24, 0, blink_on=True)
+            tmux_visor.draw_session_list(waiting_list, palette, [waiting], 0, 2, 2, 24, 0, blink_on=True)
+            normal_preview, waiting_preview = Screen(), Screen()
+            tmux_visor.draw_preview_column(
+                normal_preview, palette, normal, True, 10, 20, 2, 4, 8, ["preview"], 0, blink_on=True,
+            )
+            tmux_visor.draw_preview_column(
+                waiting_preview, palette, waiting, True, 10, 20, 2, 4, 8, ["preview"], 0, blink_on=True,
+            )
+        finally:
+            tmux_visor.curses.color_pair = original_color_pair
+
+        self.assertTrue(waiting.waiting)
+        self.assertEqual(waiting_list.lines, normal_list.lines)
+        self.assertEqual(waiting_preview.lines, normal_preview.lines)
+        self.assertNotIn(900, [style for _row, _col, _text, style in waiting_list.lines])
+
+    def test_dashboard_clears_waiting_state_before_returning_selected_session(self):
+        waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+        calls = []
+
+        def run(command):
+            calls.append(command)
+            if command[:3] == ["tmux", "list-panes", "-a"]:
+                return "waiting\t0\tshell\t%2\t1\t0\t1\n"
+            if command[:2] == ["tmux", "capture-pane"]:
+                return "preview\n"
+            if command == tmux_visor.clear_waiting_command(waiting):
+                return ""
+            raise AssertionError(f"unexpected command: {command}")
+
+        action = run_dashboard(Screen(keys=[10]), tmux_run=run)
+
+        self.assertEqual(action, waiting)
+        self.assertEqual(calls[-1], tmux_visor.clear_waiting_command(waiting))
+        self.assertEqual(calls.count(tmux_visor.clear_waiting_command(waiting)), 1)
+
+    def test_dashboard_keeps_waiting_session_in_dashboard_when_clearing_fails(self):
+        waiting = tmux_visor.Session("waiting", "0", "shell", "%2", False, True)
+        calls = []
+
+        def run(command):
+            calls.append(command)
+            if command[:3] == ["tmux", "list-panes", "-a"]:
+                return "waiting\t0\tshell\t%2\t1\t0\t1\n"
+            if command[:2] == ["tmux", "capture-pane"]:
+                return "preview\n"
+            if command == tmux_visor.clear_waiting_command(waiting):
+                raise RuntimeError("cannot clear waiting state")
+            raise AssertionError(f"unexpected command: {command}")
+
+        screen = Screen(keys=[10, ord("q")])
+        action = run_dashboard(screen, tmux_run=run)
+
+        self.assertIsNone(action)
+        self.assertEqual(calls.count(tmux_visor.clear_waiting_command(waiting)), 1)
+        self.assertFalse(any(command[:2] == ["tmux", "attach-session"] for command in calls))
+        self.assertTrue(any("tmux: cannot clear waiting state" in text for _row, _col, text, _style in screen.lines))
+
     def test_dashboard_reports_scrolled_preview_state(self):
         screen = Screen(keys=[tmux_visor.curses.KEY_PPAGE, 10])
 
@@ -413,6 +541,35 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
         self.assertEqual(run_calls, [(["tmux", "kill-session", "-t", "work"], {})])
 
+    def test_waiting_palette_uses_bright_blue_with_256_colors_and_blue_otherwise(self):
+        original_has_colors = tmux_visor.curses.has_colors
+        original_start_color = tmux_visor.curses.start_color
+        original_use_default_colors = tmux_visor.curses.use_default_colors
+        original_init_pair = tmux_visor.curses.init_pair
+        had_colors = hasattr(tmux_visor.curses, "COLORS")
+        original_colors = getattr(tmux_visor.curses, "COLORS", None)
+        pairs = []
+        try:
+            tmux_visor.curses.has_colors = lambda: True
+            tmux_visor.curses.start_color = lambda: None
+            tmux_visor.curses.use_default_colors = lambda: None
+            tmux_visor.curses.init_pair = lambda pair, foreground, background: pairs.append(
+                (pair, foreground, background)
+            )
+            for colors, expected in ((256, 39), (8, tmux_visor.curses.COLOR_BLUE)):
+                tmux_visor.curses.COLORS = colors
+                palette = tmux_visor.initialize_palette()
+                self.assertIn((palette.waiting, expected, -1), pairs)
+        finally:
+            tmux_visor.curses.has_colors = original_has_colors
+            tmux_visor.curses.start_color = original_start_color
+            tmux_visor.curses.use_default_colors = original_use_default_colors
+            tmux_visor.curses.init_pair = original_init_pair
+            if had_colors:
+                tmux_visor.curses.COLORS = original_colors
+            else:
+                del tmux_visor.curses.COLORS
+
     def test_monochrome_palette_uses_no_color_pairs(self):
         palette = tmux_visor.palette_for_colors(False)
 
@@ -434,8 +591,9 @@ class TmuxVisorModuleTests(unittest.TestCase):
                 palette.dim,
                 palette.preview_user,
                 palette.preview_assistant,
+                palette.waiting,
             ),
-            (1, 2, 3, 4, 5, 6, 7, 8),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9),
         )
 
     def test_ansi_segments_strip_sgr_codes_and_apply_color_attributes(self):

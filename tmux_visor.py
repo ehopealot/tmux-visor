@@ -38,13 +38,14 @@ class Palette:
     dim: int
     preview_user: int
     preview_assistant: int
+    waiting: int
 
 
 def palette_for_colors(colors_available: bool) -> Palette:
     """Choose stable semantic pair identifiers with a monochrome fallback."""
     if not colors_available:
-        return Palette(0, 0, 0, 0, 0, 0, 0, 0)
-    return Palette(1, 2, 3, 4, 5, 6, 7, 8)
+        return Palette(0, 0, 0, 0, 0, 0, 0, 0, 0)
+    return Palette(1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 
 def initialize_palette() -> Palette:
@@ -58,12 +59,13 @@ def initialize_palette() -> Palette:
         wide = curses.COLORS >= 256
         if wide:
             colors = dict(title=75, selected=231, selected_bg=25, attached=114,
-                          hint=245, error=203, dim=240, preview_user=81, preview_assistant=176)
+                          hint=245, error=203, dim=240, preview_user=81, preview_assistant=176,
+                          waiting=39)
         else:
             colors = dict(title=curses.COLOR_CYAN, selected=curses.COLOR_WHITE, selected_bg=curses.COLOR_BLUE,
                           attached=curses.COLOR_GREEN, hint=curses.COLOR_YELLOW, error=curses.COLOR_RED,
                           dim=curses.COLOR_WHITE, preview_user=curses.COLOR_CYAN,
-                          preview_assistant=curses.COLOR_MAGENTA)
+                          preview_assistant=curses.COLOR_MAGENTA, waiting=curses.COLOR_BLUE)
         curses.init_pair(palette.title, colors["title"], -1)
         curses.init_pair(palette.selected, colors["selected"], colors["selected_bg"])
         curses.init_pair(palette.attached, colors["attached"], -1)
@@ -72,6 +74,7 @@ def initialize_palette() -> Palette:
         curses.init_pair(palette.dim, colors["dim"], -1)
         curses.init_pair(palette.preview_user, colors["preview_user"], -1)
         curses.init_pair(palette.preview_assistant, colors["preview_assistant"], -1)
+        curses.init_pair(palette.waiting, colors["waiting"], -1)
         for offset, color in enumerate(
             (
                 curses.COLOR_BLACK,
@@ -380,6 +383,7 @@ def draw_session_list(
     row_bottom: int,
     width: int,
     list_start: int,
+    blink_on: bool = False,
 ) -> None:
     """Draw the scrolling session list into its column."""
     rows = max(0, row_bottom - row_top + 1)
@@ -403,6 +407,11 @@ def draw_session_list(
             add_text(screen, row, 0, session_row(session, True).ljust(width - 1)[: width - 1], width - 1, style)
             label = session_window_label(session)
             add_text(screen, row, max(0, width - len(label) - 1), label, len(label), style)
+        elif session.waiting and blink_on:
+            style = color_attribute(palette.waiting)
+            add_text(screen, row, 0, session_row(session, False).ljust(width - 1)[: width - 1], width - 1, style)
+            label = session_window_label(session)
+            add_text(screen, row, max(0, width - len(label) - 1), label, len(label), style)
         else:
             add_text(screen, row, 0, session_row(session, False), width, color_attribute(palette.hint))
             dot_style = color_attribute(palette.attached) if session.attached else color_attribute(palette.dim)
@@ -423,15 +432,21 @@ def draw_preview_column(
     row_bottom: int,
     lines: list[str],
     offset: int,
+    blink_on: bool = False,
 ) -> None:
     """Draw one live preview column: header bar, rule, and tail-anchored text."""
     header = session.name
     if offset > 0:
         header += f" ↑{offset}"
     selected_border = is_selected and width >= 3 and row_bottom > row_header
-    if selected_border:
-        style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
-        title = f" ▸ {header} "[: width - 2]
+    waiting_border = session.waiting and blink_on and not is_selected and width >= 3 and row_bottom > row_header
+    if selected_border or waiting_border:
+        if selected_border:
+            style = curses.A_REVERSE if not palette.selected else curses.A_BOLD | color_attribute(palette.selected)
+            title = f" ▸ {header} "[: width - 2]
+        else:
+            style = color_attribute(palette.waiting)
+            title = f" {header} "[: width - 2]
         top = f"╭{title}{'─' * max(0, width - len(title) - 2)}╮"
         add_text(screen, row_header, col, top, width, style)
         for row in range(row_header + 1, row_bottom):
@@ -485,6 +500,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
     sessions: list[Session] = []
     selected_name = initial_selected_name
     error = ""
+    reload_sessions = True
 
     def drain_keys(first: int) -> list[int]:
         if first == -1:
@@ -503,21 +519,23 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
         return keys
 
     while True:
-        if sessions and selected < len(sessions):
-            selected_name = sessions[selected].name
-        try:
-            sessions = load_sessions(run_tmux)
-            error = ""
-            if selected_name:
-                selected = next((i for i, item in enumerate(sessions) if item.name == selected_name), selected)
-            selected = min(selected, max(len(sessions) - 1, 0))
-        except RuntimeError as exc:
-            sessions, error = [], str(exc)
+        if reload_sessions:
+            if sessions and selected < len(sessions):
+                selected_name = sessions[selected].name
+            try:
+                sessions = load_sessions(run_tmux)
+                error = ""
+                if selected_name:
+                    selected = next((i for i, item in enumerate(sessions) if item.name == selected_name), selected)
+                selected = min(selected, max(len(sessions) - 1, 0))
+            except RuntimeError as exc:
+                sessions, error = [], str(exc)
 
         screen.erase()
         height, width = screen.getmaxyx()
         body_top, body_bottom = 2, max(2, height - 2)
         attached_count = sum(1 for session in sessions if session.attached)
+        blink_on = spin % 2 == 0
         stats = f"{len(sessions)} sessions · {attached_count} attached · {SPINNER_FRAMES[spin % len(SPINNER_FRAMES)]} live"
         draw_header(screen, palette, width, stats)
 
@@ -530,7 +548,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
             list_width = min(max(22, max(len(session.name) for session in sessions) + 12), max(22, width // 3))
             rows = max(1, body_bottom - body_top + 1)
             list_start = clamp_window(list_start, selected, rows, len(sessions))
-            draw_session_list(screen, palette, sessions, selected, body_top, body_bottom, list_width, list_start)
+            draw_session_list(screen, palette, sessions, selected, body_top, body_bottom, list_width, list_start, blink_on)
             for row in range(body_top, body_bottom + 1):
                 add_text(screen, row, list_width, "│", 1, color_attribute(palette.dim))
 
@@ -555,7 +573,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                     lines = ["(pane exited)"]
                 draw_preview_column(
                     screen, palette, session, is_selected, col, column_width,
-                    body_top, body_top + 2, body_bottom, lines, offset if is_selected else 0,
+                    body_top, body_top + 2, body_bottom, lines, offset if is_selected else 0, blink_on,
                 )
 
         state = ""
@@ -573,6 +591,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
 
         screen.refresh()
         spin += 1
+        reload_sessions = True
         keys = drain_keys(screen.getch())
         for key in keys:
             if key in (ord("q"), 27):
@@ -603,7 +622,15 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 if confirm_kill_session(screen, palette, session.name):
                     return KillSession(session.name)
             elif key in (curses.KEY_ENTER, 10, 13) and sessions:
-                return sessions[selected]
+                session = sessions[selected]
+                if session.waiting:
+                    try:
+                        run_tmux(clear_waiting_command(session))
+                    except RuntimeError as exc:
+                        error = str(exc)
+                        reload_sessions = False
+                        continue
+                return session
             # Timeout and r both cause the next loop to reload tmux state.
 
 
