@@ -24,3 +24,11 @@ tv
 - `q` or `Esc`: quit
 
 Sessions are listed alphabetically. An asterisk marks the currently selected session.
+
+## Waiting indicator
+
+A session with tmux option `@tmux_visor_waiting=1` is waiting for operator input.
+When unfocused, its list row and preview outline blink blue. When selected, its
+preview keeps the normal selection outline while its list row keeps blinking so
+the waiting state remains visible. Press Enter to clear the option before
+attaching to that session.
