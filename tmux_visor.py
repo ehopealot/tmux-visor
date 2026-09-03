@@ -16,7 +16,8 @@ import subprocess
 from typing import Callable, Literal
 
 
-PANE_FORMAT = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_active}\t#{session_attached}"
+WAITING_OPTION = "@tmux_visor_waiting"
+PANE_FORMAT = "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_active}\t#{session_attached}\t#{@tmux_visor_waiting}"
 REFRESH_MS = 400
 ANSI_COLOR_PAIR_START = 10
 MIN_PREVIEW_WIDTH = 24
@@ -103,6 +104,7 @@ class Session:
     window_name: str
     pane_id: str
     attached: bool
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,11 @@ def kill_session_command(session: Session | KillSession) -> list[str]:
     return ["tmux", "kill-session", "-t", session.name]
 
 
+def clear_waiting_command(session: Session) -> list[str]:
+    """Build the command used to clear a session's waiting state."""
+    return ["tmux", "set-option", "-u", "-t", session.name, WAITING_OPTION]
+
+
 def load_preview(pane_id: str, run: Callable[[list[str]], str], lines: int, offset: int = 0) -> list[str]:
     """Capture pane tail content, preserving SGR color escapes.
 
@@ -208,10 +215,10 @@ def parse_active_panes(output: str) -> list[Session]:
     sessions = []
     for line in output.splitlines():
         parts = line.split("\t")
-        if len(parts) != 6 or parts[4] != "1":
+        if len(parts) != 7 or parts[4] != "1":
             continue
-        name, window_index, window_name, pane_id, _, attached = parts
-        sessions.append(Session(name, window_index, window_name, pane_id, attached != "0"))
+        name, window_index, window_name, pane_id, _, attached, waiting = parts
+        sessions.append(Session(name, window_index, window_name, pane_id, attached != "0", waiting == "1"))
     return sorted(sessions, key=lambda session: session.name.lower())
 
 

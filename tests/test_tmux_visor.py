@@ -48,7 +48,7 @@ def run_dashboard(screen, sessions_output=None, previews=None, initial=None):
 
     def run(command):
         if command[:3] == ["tmux", "list-panes", "-a"]:
-            return sessions_output if sessions_output is not None else "main\t0\tshell\t%1\t1\t0\n"
+            return sessions_output if sessions_output is not None else "main\t0\tshell\t%1\t1\t0\t0\n"
         if command[:2] == ["tmux", "capture-pane"]:
             return previews.get(command[command.index("-t") + 1], "preview\n") if previews else "preview\n"
         raise AssertionError(f"unexpected command: {command}")
@@ -73,9 +73,9 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
     def test_parses_active_panes_into_alphabetical_sessions(self):
         output = (
-            "review\t0\tshell\t%9\t1\t0\n"
-            "build\t1\tapi\t%4\t0\t1\n"
-            "build\t1\tapi\t%5\t1\t1\n"
+            "review\t0\tshell\t%9\t1\t0\t0\n"
+            "build\t1\tapi\t%4\t0\t1\t0\n"
+            "build\t1\tapi\t%5\t1\t1\t1\n"
         )
 
         sessions = tmux_visor.parse_active_panes(output)
@@ -83,8 +83,8 @@ class TmuxVisorModuleTests(unittest.TestCase):
         self.assertEqual(
             sessions,
             [
-                tmux_visor.Session("build", "1", "api", "%5", True),
-                tmux_visor.Session("review", "0", "shell", "%9", False),
+                tmux_visor.Session("build", "1", "api", "%5", True, True),
+                tmux_visor.Session("review", "0", "shell", "%9", False, False),
             ],
         )
 
@@ -93,12 +93,21 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
         def run(command):
             calls.append(command)
-            return "main\t0\teditor\t%1\t1\t1\n"
+            return "main\t0\teditor\t%1\t1\t1\t1\n"
 
         sessions = tmux_visor.load_sessions(run)
 
-        self.assertEqual(calls, [["tmux", "list-panes", "-a", "-F", tmux_visor.PANE_FORMAT]])
-        self.assertEqual(sessions, [tmux_visor.Session("main", "0", "editor", "%1", True)])
+        self.assertEqual(
+            calls,
+            [[
+                "tmux",
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_active}\t#{session_attached}\t#{@tmux_visor_waiting}",
+            ]],
+        )
+        self.assertEqual(sessions, [tmux_visor.Session("main", "0", "editor", "%1", True, True)])
 
     def test_load_preview_requests_the_selected_pane_tail_with_escape_sequences(self):
         calls = []
@@ -143,6 +152,14 @@ class TmuxVisorModuleTests(unittest.TestCase):
         session = tmux_visor.Session("work agent", "0", "shell", "%2", False)
 
         self.assertEqual(tmux_visor.kill_session_command(session), ["tmux", "kill-session", "-t", "work agent"])
+
+    def test_clear_waiting_command_unsets_the_selected_session_waiting_option(self):
+        session = tmux_visor.Session("work agent", "0", "shell", "%2", False, True)
+
+        self.assertEqual(
+            tmux_visor.clear_waiting_command(session),
+            ["tmux", "set-option", "-u", "-t", "work agent", "@tmux_visor_waiting"],
+        )
 
     def test_dashboard_k_confirms_and_kills_the_selected_session_by_default(self):
         action = run_dashboard(Screen(keys=[ord("k"), 10]))
@@ -200,7 +217,7 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
     def test_dashboard_initially_selects_matching_session_name(self):
         screen = Screen(keys=[10])
-        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
+        output = "first\t0\tshell\t%1\t1\t0\t0\nsecond\t0\tshell\t%2\t1\t0\t0\n"
 
         session = run_dashboard(screen, sessions_output=output, previews={"%2": "chosen\n"}, initial="second")
 
@@ -209,7 +226,7 @@ class TmuxVisorModuleTests(unittest.TestCase):
     def test_dashboard_captures_the_selected_pane_for_preview_columns(self):
         calls = []
         screen = Screen(keys=[10])
-        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
+        output = "first\t0\tshell\t%1\t1\t0\t0\nsecond\t0\tshell\t%2\t1\t0\t0\n"
 
         def run(command):
             calls.append(command)
@@ -238,7 +255,7 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
     def test_dashboard_right_arrow_selects_the_next_session(self):
         screen = Screen(keys=[tmux_visor.curses.KEY_RIGHT, 10])
-        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t0\n"
+        output = "first\t0\tshell\t%1\t1\t0\t0\nsecond\t0\tshell\t%2\t1\t0\t0\n"
 
         action = run_dashboard(screen, sessions_output=output)
 
@@ -246,7 +263,7 @@ class TmuxVisorModuleTests(unittest.TestCase):
 
     def test_dashboard_highlights_the_selected_row_and_column(self):
         screen = Screen(keys=[10], size=(24, 100))
-        output = "first\t0\tshell\t%1\t1\t0\nsecond\t0\tshell\t%2\t1\t1\n"
+        output = "first\t0\tshell\t%1\t1\t0\t0\nsecond\t0\tshell\t%2\t1\t1\t0\n"
 
         run_dashboard(screen, sessions_output=output, initial="second")
 
