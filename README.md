@@ -21,9 +21,14 @@ tv
 - `Up`/`Down` or `j`/`k`: select a session
 - `Enter`: attach to the selected session; detach from tmux to return to the visor
 - `r`: refresh immediately
+- `R`: confirm a reload of all listening Pi sessions on this tmux server, including hidden panes. Busy sessions reload after settling. The count shows requests, not completions.
 - `q` or `Esc`: quit
 
 Sessions are listed alphabetically. An asterisk marks the currently selected session.
+
+## Pi reload setup
+
+Run `./install.sh`, then run `/reload` once in each already-open Pi session to load the listener. New interactive sessions load it automatically. The listener uses a private Unix socket under `~/.pi/tv` and Pi's own reload API, so no keystrokes go to shells or drafts. Subagents are excluded.
 
 ## Waiting indicator
 
