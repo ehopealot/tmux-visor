@@ -12,6 +12,7 @@ import curses
 from dataclasses import dataclass
 import locale
 import re
+import socket
 import subprocess
 from typing import Callable, Literal
 
@@ -320,8 +321,35 @@ def clamp_window(start: int, selected: int, window_size: int, total: int) -> int
 
 def confirm_kill_session(screen: curses.window, palette: Palette, name: str) -> bool:
     """Ask whether to terminate a session; Enter accepts the default Yes."""
+    return confirm_action(screen, palette, f'Kill session "{name}"? (Y/n) ')
+
+
+def request_pi_reload() -> str:
+    server = run_tmux(['tmux', 'display-message', '-p', '#{pid}']).strip()
+    count = failed = 0
+    for path in (Path.home() / '.pi/tv').glob(f'{server}-*.sock'):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(0.2)
+            try:
+                client.connect(str(path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                try:
+                    path.unlink(missing_ok=True)  # stale listener after a crash
+                except OSError:
+                    failed += 1
+            except OSError:
+                failed += 1
+            else:
+                count += 1
+    if failed:
+        return f'Reload requested: {count} Pi, {failed} failed'
+    return f'Reload requested: {count} Pi' if count else 'No listeners: run /reload in Pi first'
+
+
+def confirm_action(screen: curses.window, palette: Palette, prompt: str) -> bool:
     height, width = screen.getmaxyx()
-    prompt = f'Kill session "{name}"? (Y/n) '
+    screen.move(height - 1, 0)
+    screen.clrtoeol()
     add_text(screen, height - 1, 0, prompt, width - 1, curses.A_BOLD | color_attribute(palette.error))
     screen.refresh()
     return screen.getch() in (curses.KEY_ENTER, 10, 13, ord("y"), ord("Y"))
@@ -505,6 +533,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
     selected_name = initial_selected_name
     error = ""
     error_held = False
+    notice = ''
     reload_sessions = True
 
     def drain_keys(first: int) -> list[int]:
@@ -592,8 +621,8 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 state += " · live"
         draw_status_bar(
             screen, palette, width, height - 1,
-            "←/→ ↑/↓ j select · ↵ attach · n new · k kill · PgUp/[ ] scroll · L live · g/G ends · r refresh · q quit",
-            state,
+            "←/→ ↑/↓ j select · ↵ attach · n new · k kill · R reload Pi · PgUp/[ ] scroll · L live · g/G ends · r refresh · q quit",
+            notice or state,
         )
 
         screen.refresh()
@@ -601,6 +630,7 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
         reload_sessions = True
         keys = drain_keys(screen.getch())
         if keys:
+            notice = ''
             error_held = False
         for key in keys:
             if key in (ord("q"), 27):
@@ -622,6 +652,13 @@ def dashboard(screen: curses.window, initial_selected_name: str | None = None) -
                 scroll_offsets[name] = max(0, next_offset)
             elif key in (ord("L"), ord("l")) and sessions:
                 scroll_offsets[sessions[selected].name] = 0
+            elif key == ord('R') and sessions:
+                if confirm_action(screen, palette, 'Reload all Pi sessions when idle? (Y/n) '):
+                    try:
+                        notice = request_pi_reload()
+                    except (OSError, RuntimeError) as exc:
+                        notice = str(exc)
+                break
             elif key == ord("n"):
                 name = prompt_session_name(screen, palette)
                 if name:
